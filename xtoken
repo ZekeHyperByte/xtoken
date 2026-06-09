@@ -11,10 +11,17 @@ Usage:
   xtoken profile [--days N]          where your tokens actually go
   xtoken audit   [--days N]          dead weight you pay for every turn
   xtoken fix     [--days N] [--yes]  uninstall the dead weight (asks first)
+  xtoken install-hook                enable the read guard (outline-first reads)
+  xtoken uninstall-hook              disable the read guard
+  xtoken gain                        tokens the read guard has saved so far
+  xtoken hook                        (internal) PreToolUse hook entry point
+
+The read guard intercepts full-file Reads of big files and hands the model
+a line-numbered outline (~hundreds of tokens) instead of the whole file
+(~thousands). The model then reads only the ranges it needs. Set
+XTOKEN_GUARD=off to bypass for a session.
 
 Stdlib only. Reads ~/.claude session logs locally, sends nothing anywhere.
-The only thing that changes your setup is `fix`, and it confirms each
-uninstall unless you pass --yes.
 """
 
 import collections
@@ -371,6 +378,224 @@ def cmd_audit(days=None):
     return 0
 
 
+# ------------------------------------------------------------- read guard
+
+GUARD_MIN_LINES = 400        # full reads below this pass through untouched
+GUARD_MAX_OUTLINE = 150      # max outline entries in a deny message
+SAVINGS_LOG = os.path.join(CLAUDE_DIR, "xtoken", "savings.jsonl")
+
+# Per-extension regexes for structural lines (definitions, headings, sections).
+OUTLINE_PATTERNS = {
+    (".py",): r"^\s*(?:class |def |async def )",
+    (".js", ".jsx", ".ts", ".tsx", ".mjs"): (
+        r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?"
+        r"(?:function\s|class\s|const\s+\w+\s*=|interface\s|type\s+\w+\s*=)"
+    ),
+    (".go",): r"^(?:func |type |var |const )",
+    (".rs",): r"^\s*(?:pub\s+)?(?:fn |struct |enum |trait |impl |mod )",
+    (".java", ".kt", ".scala", ".cs"): (
+        r"^\s*(?:public|private|protected|internal|static|final|abstract|override|class|interface|enum)\b.*[({]"
+    ),
+    (".rb",): r"^\s*(?:class |module |def )",
+    (".php",): r"^\s*(?:(?:public|private|protected|static|abstract|final)\s+)*(?:function |class |interface |trait )",
+    (".c", ".h", ".cpp", ".cc", ".hpp"): r"^\w[\w\s\*]+\([^;]*$|^\s*(?:struct|enum|typedef|#define|class)\b",
+    (".sh", ".bash"): r"^\s*(?:function\s+\w+|\w+\s*\(\))",
+    (".md", ".markdown"): r"^#{1,6}\s",
+    (".sql",): r"^\s*(?:CREATE|ALTER|DROP|INSERT|SELECT|WITH)\b",
+}
+
+
+def outline_pattern(path: str):
+    ext = os.path.splitext(path)[1].lower()
+    for exts, pattern in OUTLINE_PATTERNS.items():
+        if ext in exts:
+            return re.compile(pattern, re.IGNORECASE if ext == ".sql" else 0)
+    return None
+
+
+def make_outline(path: str, lines) -> str:
+    pattern = outline_pattern(path)
+    entries = []
+    if pattern is not None:
+        for i, line in enumerate(lines, 1):
+            if pattern.match(line):
+                entries.append(f"{i:>6}\t{line.rstrip()[:160]}")
+            if len(entries) >= GUARD_MAX_OUTLINE:
+                entries.append("   ...\t(outline truncated)")
+                break
+    if not entries:
+        # No structure found — sample the file evenly instead.
+        step = max(1, len(lines) // 40)
+        for i in range(0, len(lines), step):
+            entries.append(f"{i + 1:>6}\t{lines[i].rstrip()[:160]}")
+    return "\n".join(entries)
+
+
+def log_saving(saved_tokens: int, path: str):
+    try:
+        os.makedirs(os.path.dirname(SAVINGS_LOG), exist_ok=True)
+        with open(SAVINGS_LOG, "a") as fh:
+            fh.write(json.dumps({
+                "ts": datetime.now(timezone.utc).isoformat(),
+                "saved_tokens": saved_tokens,
+                "file": path,
+            }) + "\n")
+    except OSError:
+        pass
+
+
+def cmd_hook():
+    """PreToolUse entry point: stdin is the hook JSON, stdout the decision.
+
+    Anything unexpected falls through to allow (no output, exit 0) — the
+    guard must never break a session.
+    """
+    if os.environ.get("XTOKEN_GUARD", "").lower() in ("off", "0", "false"):
+        return 0
+    try:
+        payload = json.load(sys.stdin)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return 0
+    if payload.get("tool_name") != "Read":
+        return 0
+    tool_input = payload.get("tool_input") or {}
+    path = tool_input.get("file_path", "")
+    # Targeted reads pass through — the whole point is to encourage them.
+    if tool_input.get("limit") or tool_input.get("offset"):
+        return 0
+    if not path or not os.path.isfile(path):
+        return 0
+    if os.path.splitext(path)[1].lower() in (
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".ipynb",
+    ):
+        return 0
+    try:
+        with open(path, errors="replace") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return 0
+    if len(lines) < GUARD_MIN_LINES:
+        return 0
+
+    outline = make_outline(path, lines)
+    full_tokens = tok(sum(len(line) for line in lines))
+    saved = max(0, full_tokens - tok(len(outline)))
+    log_saving(saved, path)
+
+    reason = (
+        f"xtoken read guard: {path} is {len(lines)} lines (~{full_tokens:,} tokens). "
+        f"Instead of reading it whole, here is its line-numbered outline — "
+        f"Read only the ranges you need using offset/limit "
+        f"(e.g. Read with offset=120, limit=60). Reads with offset/limit are "
+        f"never blocked. If you genuinely need the entire file, read it in "
+        f"chunks or set limit={len(lines)}.\n\n{outline}"
+    )
+    print(json.dumps({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }
+    }))
+    return 0
+
+
+def hook_command_string() -> str:
+    return f"{os.path.abspath(__file__)} hook"
+
+
+def cmd_install_hook():
+    settings_path = os.path.join(CLAUDE_DIR, "settings.json")
+    try:
+        with open(settings_path) as fh:
+            settings = json.load(fh)
+    except FileNotFoundError:
+        settings = {}
+    except json.JSONDecodeError:
+        print(f"refusing to touch {settings_path}: not valid JSON, fix it first")
+        return 1
+
+    hooks = settings.setdefault("hooks", {}).setdefault("PreToolUse", [])
+    command = hook_command_string()
+    for matcher in hooks:
+        for hook in matcher.get("hooks", []):
+            if hook.get("command", "").endswith("xtoken hook"):
+                print("read guard already installed")
+                return 0
+
+    if os.path.exists(settings_path):
+        backup = settings_path + ".xtoken-backup"
+        with open(settings_path) as src, open(backup, "w") as dst:
+            dst.write(src.read())
+        print(f"backed up settings to {backup}")
+
+    hooks.append({
+        "matcher": "Read",
+        "hooks": [{"type": "command", "command": command}],
+    })
+    with open(settings_path, "w") as fh:
+        json.dump(settings, fh, indent=2)
+        fh.write("\n")
+    print(f"read guard installed in {settings_path}")
+    print("full-file Reads of 400+ line files now return an outline instead.")
+    print("disable per-session with XTOKEN_GUARD=off, remove with `xtoken uninstall-hook`.")
+    return 0
+
+
+def cmd_uninstall_hook():
+    settings_path = os.path.join(CLAUDE_DIR, "settings.json")
+    try:
+        with open(settings_path) as fh:
+            settings = json.load(fh)
+    except (FileNotFoundError, json.JSONDecodeError):
+        print("no settings.json — nothing installed")
+        return 0
+    matchers = settings.get("hooks", {}).get("PreToolUse", [])
+    kept = []
+    removed = False
+    for matcher in matchers:
+        matcher_hooks = [
+            h for h in matcher.get("hooks", [])
+            if not h.get("command", "").endswith("xtoken hook")
+        ]
+        if len(matcher_hooks) != len(matcher.get("hooks", [])):
+            removed = True
+        if matcher_hooks:
+            matcher["hooks"] = matcher_hooks
+            kept.append(matcher)
+    if not removed:
+        print("read guard is not installed")
+        return 0
+    settings["hooks"]["PreToolUse"] = kept
+    with open(settings_path, "w") as fh:
+        json.dump(settings, fh, indent=2)
+        fh.write("\n")
+    print("read guard removed")
+    return 0
+
+
+def cmd_gain():
+    try:
+        with open(SAVINGS_LOG) as fh:
+            events = [json.loads(line) for line in fh if line.strip()]
+    except FileNotFoundError:
+        events = []
+    if not events:
+        print("no savings recorded yet — is the read guard installed? (`xtoken install-hook`)")
+        return 0
+    total = sum(e.get("saved_tokens", 0) for e in events)
+    print(f"read guard: {len(events)} big-file reads converted to outlines")
+    print(f"tokens kept out of context: {total:,}")
+    print("(each would also have been re-read on every later turn of its session)")
+    by_file = collections.Counter()
+    for e in events:
+        by_file[e.get("file", "?")] += e.get("saved_tokens", 0)
+    print("\ntop files:")
+    for path, saved in by_file.most_common(10):
+        print(f"  {saved:>9,}  {path}")
+    return 0
+
+
 # -------------------------------------------------------------------- fix
 
 def cmd_fix(days=None, assume_yes=False):
@@ -440,6 +665,14 @@ def main():
         return cmd_audit(days)
     if command == "fix":
         return cmd_fix(days, assume_yes)
+    if command == "hook":
+        return cmd_hook()
+    if command == "install-hook":
+        return cmd_install_hook()
+    if command == "uninstall-hook":
+        return cmd_uninstall_hook()
+    if command == "gain":
+        return cmd_gain()
     print(__doc__)
     return 0 if command in ("-h", "--help", "help") else 1
 

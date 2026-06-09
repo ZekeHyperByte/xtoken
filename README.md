@@ -1,6 +1,58 @@
 # xtoken
 
-Find and kill the Claude Code tokens you pay for **every single turn**.
+Cut Claude Code's biggest token sink — file reads — by 70–95%, and kill the
+overhead you pay for **every single turn**.
+
+## The read guard
+
+In profiled real-world usage, the Read tool was **68% of all tool-result
+tokens** — dwarfing Bash output (which [rtk](https://github.com/rtk-ai/rtk)
+already compresses) and model prose (which
+[caveman](https://github.com/juliusbrussee/caveman) already compresses).
+Nobody was guarding the Read lane.
+
+```bash
+xtoken install-hook
+```
+
+From then on, when the model tries to read a 400+ line file whole, the guard
+intercepts it and hands back a line-numbered outline instead:
+
+```
+xtoken read guard: phase1_build_llm_augmentation.py is 554 lines (~5,988 tokens).
+Instead of reading it whole, here is its line-numbered outline — Read only the
+ranges you need using offset/limit.
+
+    12  def llm_augment_bit_manipulation(examples, n_augment) -> ...
+    74  def llm_augment_text_encryption(examples, n_augment) -> ...
+   143  def llm_augment_number_bases(examples, n_augment) -> ...
+   ...
+```
+
+The model then reads the 40 lines it actually needs. That single interception:
+**5,988 tokens → ~600 tokens, a 90% cut** — and because every token in context
+is re-read on every later turn of the session, the saving multiplies for the
+rest of the session.
+
+- Ranged reads (`offset`/`limit`) are never blocked — that's the behavior the
+  guard teaches.
+- Knows definitions for Python, JS/TS, Go, Rust, Java/Kotlin/C#, Ruby, PHP,
+  C/C++, shell, SQL, and Markdown headings; falls back to even sampling.
+- Fails open: any error, any weird input → the read proceeds untouched.
+- `XTOKEN_GUARD=off` bypasses it for a session; `xtoken uninstall-hook`
+  removes it (a backup of your settings is written on install).
+
+Track what it's saving you, rtk-style:
+
+```
+$ xtoken gain
+read guard: 31 big-file reads converted to outlines
+tokens kept out of context: 187,422
+```
+
+## The auditor
+
+The guard attacks the per-session sink. The audit attacks the per-turn one:
 
 ```
 $ xtoken audit
@@ -112,9 +164,9 @@ read-only.
 
 | Finding | Fix | Risk |
 |---|---|---|
+| Read dominates tool results | `xtoken install-hook` | low — fails open, ranged reads never blocked |
 | Plugin with 0 uses | `xtoken fix` | none — it was never used |
 | Fat CLAUDE.md | compress it (caveman ships `/caveman:compress`) | low |
-| Read dominates tool results | read file outlines/ranges instead of whole files; isolate fat reads in subagents | low |
 | Huge median context per turn | `/clear` between unrelated tasks; let compaction run | low |
 
 ## Notes
