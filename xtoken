@@ -8,10 +8,13 @@ size — it is size x number of turns it stays in context. Fixed overhead
 multiplier: it is re-read on EVERY turn of EVERY session.
 
 Usage:
-  xtoken profile [--days N]   where your tokens actually go
-  xtoken audit   [--days N]   dead weight you pay for every turn
+  xtoken profile [--days N]          where your tokens actually go
+  xtoken audit   [--days N]          dead weight you pay for every turn
+  xtoken fix     [--days N] [--yes]  uninstall the dead weight (asks first)
 
 Stdlib only. Reads ~/.claude session logs locally, sends nothing anywhere.
+The only thing that changes your setup is `fix`, and it confirms each
+uninstall unless you pass --yes.
 """
 
 import collections
@@ -20,6 +23,7 @@ import json
 import os
 import re
 import statistics
+import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 
@@ -277,11 +281,11 @@ def skill_descriptions(install_path: str):
         yield name, len(name) + len(desc) + 20
 
 
-def cmd_audit(days=None):
-    s = collect(days)
-    turns = max(1, s["turns"])
-    rate = blended_rate(s)
+def plugin_findings(s):
+    """Cross-reference installed plugins against actual usage in the logs.
 
+    Returns a list of dicts sorted by per-turn cost, descending.
+    """
     plugins_file = os.path.join(CLAUDE_DIR, "plugins", "installed_plugins.json")
     try:
         with open(plugins_file) as fh:
@@ -289,42 +293,61 @@ def cmd_audit(days=None):
     except (OSError, json.JSONDecodeError):
         installed = {}
 
+    findings = []
+    for plugin_key, entries in installed.items():
+        plugin_name = plugin_key.split("@")[0]
+        install_path = entries[0].get("installPath", "") if entries else ""
+        skills = list(skill_descriptions(install_path))
+        per_turn_chars = sum(chars for _, chars in skills)
+        uses = sum(
+            count
+            for skill, count in s["skill_uses"].items()
+            if skill.startswith(plugin_name + ":") or skill in dict(skills)
+        )
+        uses += sum(
+            count
+            for agent, count in s["agent_uses"].items()
+            if agent.startswith(plugin_name + ":")
+        )
+        findings.append({
+            "key": plugin_key,
+            "name": plugin_name,
+            "skills": len(skills),
+            "uses": uses,
+            "tok_per_turn": tok(per_turn_chars),
+        })
+    findings.sort(key=lambda f: -f["tok_per_turn"])
+    return findings
+
+
+def is_dead_weight(finding) -> bool:
+    return finding["uses"] == 0 and finding["tok_per_turn"] > 100
+
+
+def cmd_audit(days=None):
+    s = collect(days)
+    turns = max(1, s["turns"])
+    rate = blended_rate(s)
+    findings = plugin_findings(s)
+
     print(
         f"{window_label(days)} — per-turn fixed overhead was paid on every one"
         f" of your {turns:,} turns\n"
     )
 
-    if not installed:
+    if not findings:
         print("no plugins installed (nothing in ~/.claude/plugins/installed_plugins.json)")
     else:
-        findings = []
-        for plugin_key, entries in installed.items():
-            plugin_name = plugin_key.split("@")[0]
-            install_path = entries[0].get("installPath", "") if entries else ""
-            skills = list(skill_descriptions(install_path))
-            per_turn_chars = sum(chars for _, chars in skills)
-            uses = sum(
-                count
-                for skill, count in s["skill_uses"].items()
-                if skill.startswith(plugin_name + ":") or skill in dict(skills)
-            )
-            uses += sum(
-                count
-                for agent, count in s["agent_uses"].items()
-                if agent.startswith(plugin_name + ":")
-            )
-            findings.append((per_turn_chars, plugin_name, len(skills), uses))
-
-        findings.sort(reverse=True)
         print(f"{'plugin':<36} {'skills':>6} {'uses':>6} {'tok/turn':>9} {'cost so far':>12}")
-        for per_turn_chars, name, n_skills, uses in findings:
-            per_turn = tok(per_turn_chars)
-            cost = per_turn * turns * rate
-            marker = "  <- UNUSED, uninstall" if uses == 0 and per_turn > 100 else ""
+        for f in findings:
+            cost = f["tok_per_turn"] * turns * rate
+            marker = "  <- UNUSED, uninstall" if is_dead_weight(f) else ""
             print(
-                f"{name:<36} {n_skills:>6} {uses:>6} {per_turn:>9,}"
+                f"{f['name']:<36} {f['skills']:>6} {f['uses']:>6} {f['tok_per_turn']:>9,}"
                 f" {'$%.2f' % cost:>12}{marker}"
             )
+        if any(is_dead_weight(f) for f in findings):
+            print("\nrun `xtoken fix` to uninstall the flagged plugins")
 
     # CLAUDE.md and its imports
     print()
@@ -348,6 +371,53 @@ def cmd_audit(days=None):
     return 0
 
 
+# -------------------------------------------------------------------- fix
+
+def cmd_fix(days=None, assume_yes=False):
+    s = collect(days)
+    turns = max(1, s["turns"])
+    rate = blended_rate(s)
+    dead = [f for f in plugin_findings(s) if is_dead_weight(f)]
+
+    if not dead:
+        print("nothing to fix — no installed plugin is both unused and heavy")
+        return 0
+
+    print(f"plugins with zero invocations in your logs ({window_label(days)}):\n")
+    for f in dead:
+        print(
+            f"  {f['name']:<36} {f['tok_per_turn']:>7,} tok/turn"
+            f"  (~${f['tok_per_turn'] * turns * rate:,.2f} so far)"
+        )
+    print()
+
+    freed = 0
+    for f in dead:
+        if not assume_yes:
+            try:
+                answer = input(f"uninstall {f['key']}? [y/N] ").strip().lower()
+            except EOFError:
+                print("no terminal for confirmation — re-run with --yes")
+                return 1
+            if answer not in ("y", "yes"):
+                print(f"  skipped {f['name']}")
+                continue
+        result = subprocess.run(
+            ["claude", "plugin", "uninstall", f["key"]],
+            capture_output=True, text=True,
+        )
+        if result.returncode == 0:
+            freed += f["tok_per_turn"]
+            print(f"  uninstalled {f['key']}  (-{f['tok_per_turn']:,} tok/turn)")
+        else:
+            print(f"  FAILED to uninstall {f['key']}:")
+            print("  " + (result.stderr or result.stdout).strip().replace("\n", "\n  "))
+
+    if freed:
+        print(f"\nfreed {freed:,} tokens from every future turn")
+    return 0
+
+
 def main():
     args = sys.argv[1:]
     days = None
@@ -356,15 +426,20 @@ def main():
         try:
             days = int(args[i + 1])
         except (IndexError, ValueError):
-            print("usage: xtoken [profile|audit] [--days N]")
+            print("usage: xtoken [profile|audit|fix] [--days N] [--yes]")
             return 1
         del args[i:i + 2]
+    assume_yes = "--yes" in args
+    if assume_yes:
+        args.remove("--yes")
 
     command = args[0] if args else "profile"
     if command == "profile":
         return cmd_profile(days)
     if command == "audit":
         return cmd_audit(days)
+    if command == "fix":
+        return cmd_fix(days, assume_yes)
     print(__doc__)
     return 0 if command in ("-h", "--help", "help") else 1
 

@@ -87,11 +87,32 @@ Dead weight in your fixed overhead:
 - global CLAUDE.md + imports size
 - the skills and agents you genuinely use
 
+### `xtoken fix [--days N] [--yes]`
+
+Acts on the audit. Lists every plugin that is both heavy (>100 tok/turn) and
+never invoked in your logs, then uninstalls each one via
+`claude plugin uninstall` — asking for confirmation per plugin unless you pass
+`--yes`:
+
+```
+plugins with zero invocations in your logs (all time):
+
+  engineering-advanced-skills            7,782 tok/turn  (~$137.97 so far)
+
+uninstall engineering-advanced-skills@claude-code-skills? [y/N] y
+  uninstalled engineering-advanced-skills@claude-code-skills  (-7,782 tok/turn)
+
+freed 7,782 tokens from every future turn
+```
+
+This is the only command that changes anything; `profile` and `audit` are
+read-only.
+
 ## What to do with the results
 
 | Finding | Fix | Risk |
 |---|---|---|
-| Plugin with 0 uses | `claude plugin uninstall <name>` | none — it was never used |
+| Plugin with 0 uses | `xtoken fix` | none — it was never used |
 | Fat CLAUDE.md | compress it (caveman ships `/caveman:compress`) | low |
 | Read dominates tool results | read file outlines/ranges instead of whole files; isolate fat reads in subagents | low |
 | Huge median context per turn | `/clear` between unrelated tasks; let compaction run | low |
