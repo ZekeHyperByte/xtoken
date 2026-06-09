@@ -1,22 +1,47 @@
-# xtoken
+<div align="center">
 
-Cut Claude Code's biggest token sink — file reads — by 70–95%, and kill the
-overhead you pay for **every single turn**.
+# ⚡ xtoken
 
-## The read guard
+**Cut Claude Code's biggest token sink — file reads — by 70–95%.<br>
+Then kill the overhead you pay on every single turn.**
 
-In profiled real-world usage, the Read tool was **68% of all tool-result
-tokens** — dwarfing Bash output (which [rtk](https://github.com/rtk-ai/rtk)
-already compresses) and model prose (which
-[caveman](https://github.com/juliusbrussee/caveman) already compresses).
-Nobody was guarding the Read lane.
+[![Python](https://img.shields.io/badge/python-3.8%2B-blue)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen)
+![Privacy](https://img.shields.io/badge/network%20calls-zero-orange)
+
+*Single-file, stdlib-only Python. Reads your local `~/.claude` logs.<br>
+Never sends anything anywhere.*
+
+</div>
+
+---
+
+## The missing lane
+
+Every turn, the API re-reads your **entire context**. So a token's real cost
+is not its size — it's `size × turns it stays in context`. Profiling 292
+real-world sessions (1.9B context tokens) showed where those tokens come from:
+
+| Lane | Share of injected tool tokens | Guarded by |
+|---|---:|---|
+| **File reads (`Read`)** | **68%** | **nobody — until now** |
+| Shell output (`Bash`) | 23% | [rtk](https://github.com/rtk-ai/rtk) |
+| Model prose | — | [caveman](https://github.com/juliusbrussee/caveman) |
+
+xtoken closes the Read lane — and audits the *fixed* overhead (plugins,
+CLAUDE.md) that gets re-read on every turn of every session, forever.
+
+---
+
+## 🛡 The read guard
 
 ```bash
 xtoken install-hook
 ```
 
-From then on, when the model tries to read a 400+ line file whole, the guard
-intercepts it and hands back a line-numbered outline instead:
+From then on, when the model tries to swallow a 400+ line file whole, the
+guard intercepts and hands back a **line-numbered outline** instead:
 
 ```
 xtoken read guard: phase1_build_llm_augmentation.py is 554 lines (~5,988 tokens).
@@ -26,23 +51,25 @@ ranges you need using offset/limit.
     12  def llm_augment_bit_manipulation(examples, n_augment) -> ...
     74  def llm_augment_text_encryption(examples, n_augment) -> ...
    143  def llm_augment_number_bases(examples, n_augment) -> ...
-   ...
 ```
 
-The model then reads the 40 lines it actually needs. That single interception:
-**5,988 tokens → ~600 tokens, a 90% cut** — and because every token in context
-is re-read on every later turn of the session, the saving multiplies for the
-rest of the session.
+The model then reads the 40 lines it actually needs.
 
-- Ranged reads (`offset`/`limit`) are never blocked — that's the behavior the
-  guard teaches.
-- Knows definitions for Python, JS/TS, Go, Rust, Java/Kotlin/C#, Ruby, PHP,
-  C/C++, shell, SQL, and Markdown headings; falls back to even sampling.
-- Fails open: any error, any weird input → the read proceeds untouched.
-- `XTOKEN_GUARD=off` bypasses it for a session; `xtoken uninstall-hook`
-  removes it (a backup of your settings is written on install).
+> **5,988 tokens → ~600 tokens. A 90% cut on a single read** — multiplied by
+> every later turn of the session, because context is re-read each turn.
 
-Track what it's saving you, rtk-style:
+**Designed to never get in the way:**
+
+- 🎯 Ranged reads (`offset`/`limit`) are **never blocked** — that's the
+  behavior the guard teaches
+- 🗂 Knows definitions for Python, JS/TS, Go, Rust, Java/Kotlin/C#, Ruby,
+  PHP, C/C++, shell, SQL, and Markdown headings; even-sampling fallback for
+  everything else
+- 🛟 **Fails open** — any error, any weird input, the read proceeds untouched
+- 🔌 `XTOKEN_GUARD=off` bypasses for a session; `xtoken uninstall-hook`
+  removes it (your settings are backed up on install)
+
+Track the winnings, rtk-style:
 
 ```
 $ xtoken gain
@@ -50,9 +77,12 @@ read guard: 31 big-file reads converted to outlines
 tokens kept out of context: 187,422
 ```
 
-## The auditor
+---
 
-The guard attacks the per-session sink. The audit attacks the per-turn one:
+## 🔍 The auditor
+
+The guard attacks the per-session sink. The audit attacks the per-turn one —
+the system prompt freight you pay before typing a single word:
 
 ```
 $ xtoken audit
@@ -65,120 +95,82 @@ caveman                                  13     23     1,402       $24.79
 frontend-design                           1      0        72        $1.27
 ```
 
-That first line is real: a plugin installed once, never invoked, silently adding
-~7.8k tokens to the system prompt of **every turn of every session**. One
-`claude plugin uninstall` made every future session cheaper and leaner — with
-zero loss of capability, because it was never used.
-
-## The insight
-
-A token's real cost is not its size — it is `size x turns it stays in context`.
-Every API turn re-reads your entire context: system prompt, plugin skill
-descriptions, CLAUDE.md, all prior tool results.
-
-Tools like [rtk](https://github.com/rtk-ai/rtk) shrink Bash output at injection
-time and [caveman](https://github.com/juliusbrussee/caveman) shrinks model
-prose — both attack injection size. xtoken attacks the third and largest sink:
-**context residency**. Fixed overhead has the worst possible multiplier — it is
-paid on every turn, forever. In the profiled sessions that built this tool, it
-was **27% of all tokens processed**.
-
-Leaner fixed context is not just cheaper. It means more headroom before
-compaction kicks in and less irrelevant instruction noise in front of the
-model — quality goes up, not down.
-
-## Install
+That first line is real: a plugin installed once, never invoked, silently
+adding ~7.8k tokens to **every turn of every session**. Plugin *bodies* load
+on demand — but their *descriptions* sit in the system prompt always. That's
+the ad space you're paying for.
 
 ```bash
-git clone https://github.com/<you>/xtoken && cd xtoken
-chmod +x xtoken
-ln -s "$(pwd)/xtoken" ~/.local/bin/xtoken
+xtoken fix        # uninstalls the flagged plugins, confirming each one
 ```
 
-Single-file stdlib Python 3.8+. No dependencies. Reads your local `~/.claude`
-session logs and **never sends anything anywhere**.
+---
 
-## Commands
-
-### `xtoken profile [--days N]`
-
-Where your tokens actually go — real usage fields from the session logs, priced
-per model (cache reads at 0.1x input price, cache writes at 1.25x):
+## 📊 The profiler
 
 ```
+$ xtoken profile --days 7
+
 last 7 days | sessions 246 | turns 4,652
 
-API usage and cost by model
-  claude-opus-4-8     in 2,133,074  cache_r 366,605,282  cache_w 11,902,160  out 3,593,917  $358.20
-  ...
-  TOTAL (API-price equivalent)                                                              $417.32
+API usage and cost by model (cache read 0.1x, write 1.25x input price)
+  claude-opus-4-8    in 2,133,074  cache_r 366,605,282  cache_w 11,902,160  out 3,593,917  $358.20
+  TOTAL (API-price equivalent)                                                             $417.32
 
 context residency (the real bill)
   total context processed       413,432,780 tokens
-  median context per turn            79,392
   fixed overhead per turn            24,294  (median first-turn context)
   fixed overhead total          113,015,688  (27% of everything, ~$114.08)
 
 tool results injected (each replayed every later turn of its session)
   Read       443,612 tok  (425 calls, avg 1,043)
   Bash       235,719 tok  (809 calls, avg 291)
-  ...
 ```
 
-On a subscription plan you don't pay per token, but the dollar figure is still
-the honest measure of compute you burn — and context headroom you lose.
+Exact numbers from the API usage fields in your logs, priced per model. On a
+subscription you don't pay per token — but the dollar figure is still the
+honest measure of compute you burn and context headroom you lose.
 
-### `xtoken audit [--days N]`
+---
 
-Dead weight in your fixed overhead:
+## 🚀 Install
 
-- every installed plugin: skill count, tokens it adds to each turn's system
-  prompt, what it has cost so far at your own blended rate — and whether you
-  ever actually invoked it (cross-referenced against your logs)
-- flags installed-but-never-used plugins
-- global CLAUDE.md + imports size
-- the skills and agents you genuinely use
+```bash
+git clone https://github.com/ZekeHyperByte/xtoken && cd xtoken
+chmod +x xtoken
+ln -s "$(pwd)/xtoken" ~/.local/bin/xtoken
 
-### `xtoken fix [--days N] [--yes]`
-
-Acts on the audit. Lists every plugin that is both heavy (>100 tok/turn) and
-never invoked in your logs, then uninstalls each one via
-`claude plugin uninstall` — asking for confirmation per plugin unless you pass
-`--yes`:
-
-```
-plugins with zero invocations in your logs (all time):
-
-  engineering-advanced-skills            7,782 tok/turn  (~$137.97 so far)
-
-uninstall engineering-advanced-skills@claude-code-skills? [y/N] y
-  uninstalled engineering-advanced-skills@claude-code-skills  (-7,782 tok/turn)
-
-freed 7,782 tokens from every future turn
+xtoken profile        # see your burn
+xtoken audit          # find the dead weight
+xtoken fix            # remove it
+xtoken install-hook   # guard the Read lane
 ```
 
-This is the only command that changes anything; `profile` and `audit` are
-read-only.
+Python 3.8+, no dependencies, no network. `profile`, `audit`, and `gain` are
+read-only; `fix` and `install-hook` confirm or back up before changing
+anything.
 
-## What to do with the results
+## Commands
 
-| Finding | Fix | Risk |
+| Command | What it does | Touches your setup? |
 |---|---|---|
-| Read dominates tool results | `xtoken install-hook` | low — fails open, ranged reads never blocked |
-| Plugin with 0 uses | `xtoken fix` | none — it was never used |
-| Fat CLAUDE.md | compress it (caveman ships `/caveman:compress`) | low |
-| Huge median context per turn | `/clear` between unrelated tasks; let compaction run | low |
+| `xtoken profile [--days N]` | Per-model usage + cost, residency breakdown | no |
+| `xtoken audit [--days N]` | Per-plugin tok/turn vs actual invocations | no |
+| `xtoken fix [--yes]` | Uninstall heavy, never-used plugins | asks per plugin |
+| `xtoken install-hook` | Enable the read guard | backs up settings first |
+| `xtoken uninstall-hook` | Disable the read guard | yes |
+| `xtoken gain` | Tokens the guard has saved | no |
 
 ## Notes
 
-- Token counts for tool-result text use a ~3.7 chars/token estimate; API totals
-  and costs come from the exact usage fields in the logs.
-- Pricing table is built in (Fable/Opus/Sonnet/Haiku, June 2026); unknown
-  models are listed unpriced.
-- "cost so far" in audit assumes the plugin was installed for the whole
-  window; for recent installs it overstates the past, but the tok/turn figure
-  is what you keep paying going forward.
+- Tool-result token counts use a ~3.7 chars/token estimate; API totals and
+  costs come from exact usage fields.
+- Pricing table built in (Fable / Opus / Sonnet / Haiku, June 2026); unknown
+  models listed unpriced.
+- Audit's "cost so far" assumes the plugin was installed for the whole
+  window — for recent installs it overstates the past, but tok/turn is what
+  you keep paying going forward.
 
 ## License
 
-MIT
+[MIT](LICENSE)
