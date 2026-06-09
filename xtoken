@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""xtoken — find and kill the tokens you pay for every single turn.
+
+rtk shrinks Bash output. caveman shrinks model prose. xtoken attacks the
+third and biggest sink: context residency. A token's real cost is not its
+size — it is size x number of turns it stays in context. Fixed overhead
+(system prompt, plugin skill descriptions, CLAUDE.md) has the worst
+multiplier: it is re-read on EVERY turn of EVERY session.
+
+Usage:
+  xtoken profile [--days N]   where your tokens actually go
+  xtoken audit   [--days N]   dead weight you pay for every turn
+
+Stdlib only. Reads ~/.claude session logs locally, sends nothing anywhere.
+"""
+
+import collections
+import glob
+import json
+import os
+import re
+import statistics
+import sys
+from datetime import datetime, timedelta, timezone
+
+CLAUDE_DIR = os.path.expanduser("~/.claude")
+CHARS_PER_TOKEN = 3.7  # rough average for mixed code/English
+
+# (model-id substring, $ per MTok input, $ per MTok output) — first match wins.
+# Cache read = 0.1x input price; cache write = 1.25x (5-minute TTL).
+PRICING = [
+    ("fable", 10.0, 50.0),
+    ("opus-4-1", 15.0, 75.0),
+    ("opus-4-2025", 15.0, 75.0),
+    ("opus", 5.0, 25.0),
+    ("sonnet", 3.0, 15.0),
+    ("3-5-haiku", 0.8, 4.0),
+    ("3-haiku", 0.25, 1.25),
+    ("haiku", 1.0, 5.0),
+]
+CACHE_READ_MULT = 0.1
+CACHE_WRITE_MULT = 1.25
+
+
+def tok(chars: int) -> int:
+    return int(chars / CHARS_PER_TOKEN)
+
+
+def model_rates(model: str):
+    for needle, inp, out in PRICING:
+        if needle in model:
+            return inp, out
+    return None
+
+
+def usage_cost(model: str, u: dict) -> float:
+    rates = model_rates(model)
+    if rates is None:
+        return 0.0
+    inp, out = rates
+    return (
+        u["input"] * inp
+        + u["cache_read"] * inp * CACHE_READ_MULT
+        + u["cache_write"] * inp * CACHE_WRITE_MULT
+        + u["output"] * out
+    ) / 1_000_000
+
+
+def iter_log_lines(cutoff=None):
+    """Yield (filepath, parsed_json) for every line of every session log.
+
+    With a cutoff datetime, entries carrying an older timestamp are skipped
+    (entries without a timestamp are kept so tool_use/result pairing works).
+    """
+    pattern = os.path.join(CLAUDE_DIR, "projects", "**", "*.jsonl")
+    for path in glob.glob(pattern, recursive=True):
+        try:
+            with open(path) as fh:
+                for line in fh:
+                    try:
+                        entry = json.loads(line)
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        continue
+                    if cutoff is not None:
+                        ts = entry.get("timestamp")
+                        if ts:
+                            try:
+                                when = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                                if when < cutoff:
+                                    continue
+                            except ValueError:
+                                pass
+                    yield path, entry
+        except OSError:
+            continue
+
+
+def result_text(block) -> str:
+    content = block.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            part.get("text", "") for part in content if isinstance(part, dict)
+        )
+    return ""
+
+
+# ---------------------------------------------------------------- collect
+
+def collect(days=None):
+    """Single pass over all logs; returns aggregate stats."""
+    cutoff = None
+    if days is not None:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+
+    blank_usage = lambda: {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
+    s = {
+        "turns": 0,
+        "by_model": collections.defaultdict(blank_usage),
+        "first_turn_ctx": [],   # context size at first assistant turn per session
+        "per_turn_ctx": [],
+        "tool_result_chars": collections.Counter(),
+        "tool_result_calls": collections.Counter(),
+        "assistant_text_chars": 0,
+        "skill_uses": collections.Counter(),
+        "agent_uses": collections.Counter(),
+        "sessions": 0,
+    }
+    current_file = None
+    first_seen = False
+    id_to_tool = {}
+
+    for path, entry in iter_log_lines(cutoff):
+        if path != current_file:
+            current_file = path
+            first_seen = False
+            id_to_tool = {}
+            s["sessions"] += 1
+
+        kind = entry.get("type")
+        message = entry.get("message") or {}
+        content = message.get("content")
+
+        if kind == "assistant":
+            usage = message.get("usage") or {}
+            ctx = (
+                usage.get("input_tokens", 0)
+                + usage.get("cache_read_input_tokens", 0)
+                + usage.get("cache_creation_input_tokens", 0)
+            )
+            if ctx:
+                s["turns"] += 1
+                s["per_turn_ctx"].append(ctx)
+                if not first_seen:
+                    s["first_turn_ctx"].append(ctx)
+                    first_seen = True
+            mu = s["by_model"][message.get("model", "?")]
+            mu["input"] += usage.get("input_tokens", 0)
+            mu["output"] += usage.get("output_tokens", 0)
+            mu["cache_read"] += usage.get("cache_read_input_tokens", 0)
+            mu["cache_write"] += usage.get("cache_creation_input_tokens", 0)
+            if isinstance(content, list):
+                for block in content:
+                    btype = block.get("type")
+                    if btype == "text":
+                        s["assistant_text_chars"] += len(block.get("text", ""))
+                    elif btype == "tool_use":
+                        name = block.get("name", "?")
+                        id_to_tool[block.get("id")] = name
+                        tool_input = block.get("input", {})
+                        if name == "Skill":
+                            s["skill_uses"][tool_input.get("skill", "?")] += 1
+                        elif name == "Agent":
+                            s["agent_uses"][
+                                tool_input.get("subagent_type", "general-purpose")
+                            ] += 1
+        elif kind == "user" and isinstance(content, list):
+            for block in content:
+                if block.get("type") == "tool_result":
+                    name = id_to_tool.get(block.get("tool_use_id"), "?")
+                    s["tool_result_chars"][name] += len(result_text(block))
+                    s["tool_result_calls"][name] += 1
+    return s
+
+
+def blended_rate(s) -> float:
+    """Effective $ per context token, derived from the user's own usage mix."""
+    total_cost = sum(usage_cost(m, u) for m, u in s["by_model"].items())
+    total_ctx = sum(s["per_turn_ctx"])
+    return total_cost / total_ctx if total_ctx else 0.0
+
+
+def window_label(days):
+    return f"last {days} days" if days else "all time"
+
+
+# ---------------------------------------------------------------- profile
+
+def cmd_profile(days=None):
+    s = collect(days)
+    if not s["turns"]:
+        print("no session logs with usage data found under ~/.claude/projects")
+        if days:
+            print(f"(window: {window_label(days)} — try without --days)")
+        return 1
+
+    total_ctx = sum(s["per_turn_ctx"])
+    fixed = int(statistics.median(s["first_turn_ctx"]))
+    fixed_total = fixed * s["turns"]
+    rate = blended_rate(s)
+
+    print(f"{window_label(days)} | sessions {s['sessions']:,} | turns {s['turns']:,}")
+    print()
+    print("API usage and cost by model (cache read 0.1x, write 1.25x input price)")
+    total_cost = 0.0
+    for model, u in sorted(
+        s["by_model"].items(), key=lambda kv: -usage_cost(kv[0], kv[1])
+    ):
+        cost = usage_cost(model, u)
+        total_cost += cost
+        unpriced = "  (unknown model, not priced)" if model_rates(model) is None else ""
+        print(
+            f"  {model:<32} in {u['input']:>11,}  cache_r {u['cache_read']:>14,}"
+            f"  cache_w {u['cache_write']:>12,}  out {u['output']:>11,}"
+            f"  ${cost:>9,.2f}{unpriced}"
+        )
+    print(f"  {'TOTAL (API-price equivalent)':<32} {'':>76}  ${total_cost:>9,.2f}")
+    print()
+    print("context residency (the real bill)")
+    print(f"  total context processed   {total_ctx:>15,} tokens")
+    print(f"  median context per turn   {int(statistics.median(s['per_turn_ctx'])):>15,}")
+    print(f"  fixed overhead per turn   {fixed:>15,}  (median first-turn context)")
+    print(
+        f"  fixed overhead total      {fixed_total:>15,}"
+        f"  ({100 * fixed_total / total_ctx:.0f}% of everything,"
+        f" ~${fixed_total * rate:,.2f})"
+    )
+    print()
+    print("tool results injected (each replayed every later turn of its session)")
+    total_results = sum(s["tool_result_chars"].values())
+    for name, chars in s["tool_result_chars"].most_common(12):
+        calls = s["tool_result_calls"][name]
+        print(
+            f"  {name:<38} {tok(chars):>11,} tok"
+            f"  ({calls:,} calls, avg {tok(chars // max(1, calls)):,})"
+        )
+    print(f"  {'TOTAL':<38} {tok(total_results):>11,} tok")
+    print()
+    print(f"model prose (caveman territory)       {tok(s['assistant_text_chars']):>11,} tok")
+    print()
+    print("run `xtoken audit` to find dead weight in the fixed overhead")
+    return 0
+
+
+# ------------------------------------------------------------------ audit
+
+def skill_descriptions(install_path: str):
+    """Yield (skill_name, description_chars) for each SKILL.md in a plugin."""
+    for path in glob.glob(
+        os.path.join(install_path, "**", "SKILL.md"), recursive=True
+    ):
+        try:
+            with open(path) as fh:
+                head = fh.read(4000)
+        except OSError:
+            continue
+        name_m = re.search(r"^name:\s*(.+)$", head, re.MULTILINE)
+        desc_m = re.search(
+            r"^description:\s*(.+?)(?=\n\S+:|\n---)", head, re.MULTILINE | re.DOTALL
+        )
+        name = name_m.group(1).strip() if name_m else os.path.basename(
+            os.path.dirname(path)
+        )
+        desc = desc_m.group(1).strip() if desc_m else ""
+        # per-skill system-prompt cost ~= name + description + format glue
+        yield name, len(name) + len(desc) + 20
+
+
+def cmd_audit(days=None):
+    s = collect(days)
+    turns = max(1, s["turns"])
+    rate = blended_rate(s)
+
+    plugins_file = os.path.join(CLAUDE_DIR, "plugins", "installed_plugins.json")
+    try:
+        with open(plugins_file) as fh:
+            installed = json.load(fh).get("plugins", {})
+    except (OSError, json.JSONDecodeError):
+        installed = {}
+
+    print(
+        f"{window_label(days)} — per-turn fixed overhead was paid on every one"
+        f" of your {turns:,} turns\n"
+    )
+
+    if not installed:
+        print("no plugins installed (nothing in ~/.claude/plugins/installed_plugins.json)")
+    else:
+        findings = []
+        for plugin_key, entries in installed.items():
+            plugin_name = plugin_key.split("@")[0]
+            install_path = entries[0].get("installPath", "") if entries else ""
+            skills = list(skill_descriptions(install_path))
+            per_turn_chars = sum(chars for _, chars in skills)
+            uses = sum(
+                count
+                for skill, count in s["skill_uses"].items()
+                if skill.startswith(plugin_name + ":") or skill in dict(skills)
+            )
+            uses += sum(
+                count
+                for agent, count in s["agent_uses"].items()
+                if agent.startswith(plugin_name + ":")
+            )
+            findings.append((per_turn_chars, plugin_name, len(skills), uses))
+
+        findings.sort(reverse=True)
+        print(f"{'plugin':<36} {'skills':>6} {'uses':>6} {'tok/turn':>9} {'cost so far':>12}")
+        for per_turn_chars, name, n_skills, uses in findings:
+            per_turn = tok(per_turn_chars)
+            cost = per_turn * turns * rate
+            marker = "  <- UNUSED, uninstall" if uses == 0 and per_turn > 100 else ""
+            print(
+                f"{name:<36} {n_skills:>6} {uses:>6} {per_turn:>9,}"
+                f" {'$%.2f' % cost:>12}{marker}"
+            )
+
+    # CLAUDE.md and its imports
+    print()
+    total_chars = 0
+    for path in glob.glob(os.path.join(CLAUDE_DIR, "*.md")):
+        if os.path.basename(path) == "MEMORY.md":
+            continue
+        try:
+            total_chars += os.path.getsize(path)
+        except OSError:
+            pass
+    print(f"global CLAUDE.md + imports: ~{tok(total_chars):,} tok/turn")
+
+    print()
+    print("skills you actually use:")
+    for skill, count in s["skill_uses"].most_common(10) or [("(none)", 0)]:
+        print(f"  {count:>4}x  {skill}")
+    print("agents you actually use:")
+    for agent, count in s["agent_uses"].most_common(10) or [("(none)", 0)]:
+        print(f"  {count:>4}x  {agent}")
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    days = None
+    if "--days" in args:
+        i = args.index("--days")
+        try:
+            days = int(args[i + 1])
+        except (IndexError, ValueError):
+            print("usage: xtoken [profile|audit] [--days N]")
+            return 1
+        del args[i:i + 2]
+
+    command = args[0] if args else "profile"
+    if command == "profile":
+        return cmd_profile(days)
+    if command == "audit":
+        return cmd_audit(days)
+    print(__doc__)
+    return 0 if command in ("-h", "--help", "help") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
